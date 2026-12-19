@@ -1,0 +1,6 @@
+{
+  "name": "Aviator Game Online",
+  "description": "Explore Aviator-style crash gaming with airplane animations, exciting multipliers, live game interface and interactive gameplay. Discover the gaming experience online.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
