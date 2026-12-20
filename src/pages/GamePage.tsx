@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { History, Volume2, VolumeX, ChevronDown, ChevronUp } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
 import { AviatorCanvas } from '../components/AviatorCanvas';
@@ -86,9 +87,17 @@ export function GamePage() {
               <div className="bg-[#18191c] border border-white/10 rounded-xl p-3">
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-xs font-semibold text-zinc-200">Recent Round Multipliers</span>
-                  <span className="text-[11px] font-mono text-zinc-500">
-                    {recentHistory.length} rounds
-                  </span>
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] font-mono text-zinc-500">
+                      {recentHistory.length} rounds
+                    </span>
+                    <Link
+                      to="/history?tab=results"
+                      className="text-[11px] font-medium text-[#34b3f1] hover:underline"
+                    >
+                      All Results →
+                    </Link>
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {recentHistory.map((item) => (

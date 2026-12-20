@@ -318,8 +318,11 @@ class DataStore {
   supabaseHydrated = false;
   supabaseLastError: string | null = null;
   supabaseErrors: Record<string, string> = {};
+  supabaseErrorCodes: Record<string, string> = {};
   supabaseSerialsCount = 0;
   supabaseRoundsCount = 0;
+  supabaseUsersCount = 0;
+  supabaseLoginHistoryCount = 0;
   supabaseHydratedAt: string | null = null;
 
   private serialTableSchema: {
@@ -339,6 +342,7 @@ class DataStore {
   };
   private hasGameStateTable = true;
   private hasPredictionsTable = true;
+  private hasGameRoundsWriteCompat = true;
 
   constructor() {
     // Seed recent rounds for initial display immediately on boot
@@ -390,9 +394,16 @@ class DataStore {
         : typeof err === 'object' && err !== null && 'message' in err
           ? String((err as { message: unknown }).message)
           : String(err);
+    let code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code: unknown }).code || 'ERR')
+        : 'ERR';
+    const missing = this.extractMissingColumn(err);
+    if (missing) code = `${code}:${missing}`;
     this.supabaseErrors[context] = msg;
+    this.supabaseErrorCodes[context] = code;
     this.supabaseLastError = `${context}: ${msg}`;
-    console.warn(`[Supabase] ${this.supabaseLastError}`);
+    console.warn(`[Supabase] ${this.supabaseLastError} (code=${code})`);
   }
 
   private isMissingTableError(err: unknown): boolean {
@@ -403,6 +414,119 @@ class DataStore {
           ? String((err as { message: unknown }).message)
           : String(err);
     return /could not find the table|relation .* does not exist/i.test(msg);
+  }
+
+  private extractMissingColumn(err: unknown): string | null {
+    const msg =
+      typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message: unknown }).message)
+        : '';
+    const m1 = msg.match(/Could not find the '([a-zA-Z0-9_]+)' column/i);
+    if (m1) return m1[1];
+    const m2 = msg.match(/column\s+(?:[a-zA-Z0-9_"]+\.)?"?([a-zA-Z0-9_]+)"?\s+does not exist/i);
+    if (m2) return m2[1];
+    return null;
+  }
+
+  private readonly protectedColumns = new Set([
+    'email',
+    'username',
+    'password_hash',
+    'user_id',
+    'balance_cents',
+    'role',
+    'serial_number',
+    'crash_multiplier',
+  ]);
+
+  private async resilientInsert(
+    sb: SupabaseClient,
+    table: string,
+    initialPayload: Record<string, unknown>,
+    selectBack = false,
+    context?: string
+  ): Promise<{ data: Record<string, unknown> | null; error: unknown | null }> {
+    const payload = { ...initialPayload };
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const q = sb.from(table).insert(payload);
+      const res = selectBack ? await q.select('*').single() : await q;
+      if (!res.error) {
+        if (context) {
+          delete this.supabaseErrors[context];
+          delete this.supabaseErrorCodes[context];
+          if (Object.keys(this.supabaseErrors).length === 0) this.supabaseLastError = null;
+        }
+        return { data: (res.data as Record<string, unknown> | null) ?? null, error: null };
+      }
+      const missingCol = this.extractMissingColumn(res.error);
+      if (missingCol && missingCol in payload && !this.protectedColumns.has(missingCol)) {
+        delete payload[missingCol];
+        console.warn(`[Supabase] Retrying ${table} insert without missing column '${missingCol}'`);
+        continue;
+      }
+      return { data: null, error: res.error };
+    }
+    return { data: null, error: new Error(`Too many missing columns on ${table}`) };
+  }
+
+  private async resilientUpsert(
+    sb: SupabaseClient,
+    table: string,
+    initialPayload: Record<string, unknown>,
+    onConflict: string,
+    context?: string
+  ): Promise<{ error: unknown | null }> {
+    const payload = { ...initialPayload };
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const { error } = await sb.from(table).upsert(payload, { onConflict });
+      if (!error) {
+        if (context) {
+          delete this.supabaseErrors[context];
+          delete this.supabaseErrorCodes[context];
+          if (Object.keys(this.supabaseErrors).length === 0) this.supabaseLastError = null;
+        }
+        return { error: null };
+      }
+      const missingCol = this.extractMissingColumn(error);
+      if (missingCol && missingCol in payload && !this.protectedColumns.has(missingCol)) {
+        delete payload[missingCol];
+        console.warn(`[Supabase] Retrying ${table} upsert without missing column '${missingCol}'`);
+        continue;
+      }
+      return { error };
+    }
+    return { error: new Error(`Too many missing columns on ${table}`) };
+  }
+
+  private async resilientUpdate(
+    sb: SupabaseClient,
+    table: string,
+    matchCol: string,
+    matchVal: string | number,
+    initialPayload: Record<string, unknown>,
+    context?: string
+  ): Promise<{ error: unknown | null }> {
+    const payload = { ...initialPayload };
+    for (let attempt = 0; attempt < 10; attempt++) {
+      if (Object.keys(payload).length === 0) return { error: null };
+      const { error } = await sb.from(table).update(payload).eq(matchCol, matchVal);
+      if (!error) {
+        if (context) {
+          delete this.supabaseErrors[context];
+          delete this.supabaseErrorCodes[context];
+          if (Object.keys(this.supabaseErrors).length === 0) this.supabaseLastError = null;
+        }
+        return { error: null };
+      }
+      const missingCol = this.extractMissingColumn(error);
+      if (missingCol && missingCol in payload && !this.protectedColumns.has(missingCol)) {
+        delete payload[missingCol];
+        console.warn(`[Supabase] Retrying ${table} update without missing column '${missingCol}'`);
+        continue;
+      }
+      return { error };
+    }
+    return { error: new Error(`Too many missing columns on ${table}`) };
   }
 
   private detectSerialSchemaFromRow(row: Record<string, unknown>) {
@@ -466,6 +590,8 @@ class DataStore {
       serialsCount: this.supabaseSerialsCount,
       cachedSerialsCount: this.serialResults.size,
       roundsCount: this.supabaseRoundsCount,
+      usersCount: this.supabaseUsersCount,
+      loginHistoryCount: this.supabaseLoginHistoryCount,
       serialSchema: this.serialTableSchema.detected
         ? {
             serialCol: this.serialTableSchema.serialCol,
@@ -486,6 +612,7 @@ class DataStore {
       serialsCount: this.supabaseSerialsCount,
       cachedSerialsCount: this.serialResults.size,
       roundsCount: this.supabaseRoundsCount,
+      usersCount: this.supabaseUsersCount,
       hasError: Boolean(this.supabaseLastError),
       serialSchema: this.serialTableSchema.detected
         ? {
@@ -651,6 +778,31 @@ class DataStore {
           console.log(
             `[Supabase] Connected, Real_serial_results is empty (0 rows), rounds=${this.supabaseRoundsCount}`
           );
+        }
+      }
+
+      // 5. Hydrate users_profiles, Real_wallets, and login_history
+      await this.refreshUsersFromSupabase();
+
+      const { data: logins, error: loginErr, count: loginCount } = await sb
+        .from('login_history')
+        .select('*', { count: 'exact' })
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (loginErr) {
+        this.logSupabaseError('login_history', loginErr);
+      } else {
+        this.supabaseLoginHistoryCount = loginCount ?? (logins?.length || 0);
+        if (logins && logins.length > 0) {
+          this.loginHistory = logins.map((l) => ({
+            id: Number(l.id || 0),
+            user_id: l.user_id !== null && l.user_id !== undefined ? Number(l.user_id) : null,
+            email: l.email ? String(l.email) : null,
+            event_type: String(l.event_type || 'login'),
+            ip_address: l.ip_address ? String(l.ip_address) : null,
+            user_agent: l.user_agent ? String(l.user_agent) : null,
+            created_at: String(l.created_at || new Date().toISOString()),
+          }));
         }
       }
 
@@ -828,6 +980,189 @@ class DataStore {
     return this.users.find((u) => u.user_uuid === uuid);
   }
 
+  private mapUserRow(row: Record<string, unknown>): UserProfile | null {
+    const id = Number(row.id);
+    const email = row.email ? String(row.email).trim().toLowerCase() : '';
+    const username = row.username ? String(row.username).trim() : '';
+    if (!Number.isFinite(id) || !email) return null;
+    return {
+      id: Math.floor(id),
+      user_uuid: row.user_uuid ? String(row.user_uuid) : crypto.randomUUID(),
+      auth_uid: row.auth_uid ? String(row.auth_uid) : null,
+      email,
+      username: username || email.split('@')[0],
+      password_hash: row.password_hash ? String(row.password_hash) : null,
+      role: row.role === 'admin' ? 'admin' : 'player',
+      kyc_status:
+        row.kyc_status === 'verified' || row.kyc_status === 'rejected' ? row.kyc_status : 'pending',
+      age_verified: row.age_verified !== false,
+      full_name: row.full_name ? String(row.full_name) : null,
+      mobile_number: row.mobile_number ? String(row.mobile_number) : null,
+      country: row.country ? String(row.country) : 'India',
+      referral_code: row.referral_code ? String(row.referral_code) : generateReferralCode(new Set()),
+      referred_by_user_id:
+        row.referred_by_user_id !== null && row.referred_by_user_id !== undefined
+          ? Number(row.referred_by_user_id)
+          : null,
+      self_excluded_until: row.self_excluded_until ? String(row.self_excluded_until) : null,
+      is_suspended: Boolean(row.is_suspended),
+      created_at: row.created_at ? String(row.created_at) : new Date().toISOString(),
+      last_login_at: row.last_login_at ? String(row.last_login_at) : null,
+    };
+  }
+
+  private upsertLocalUser(user: UserProfile) {
+    const idx = this.users.findIndex((u) => u.id === user.id || u.email.toLowerCase() === user.email.toLowerCase());
+    if (idx >= 0) {
+      this.users[idx] = user;
+    } else {
+      this.users.push(user);
+    }
+    if (user.id >= this.nextUserId) {
+      this.nextUserId = user.id + 1;
+    }
+  }
+
+  async refreshUsersFromSupabase(): Promise<void> {
+    const sb = getSupabaseAdmin();
+    if (!sb) return;
+
+    const { data: userRows, error: userErr, count: userCount } = await sb
+      .from('users_profiles')
+      .select('*', { count: 'exact' })
+      .order('id', { ascending: true })
+      .limit(1000);
+
+    if (userErr) {
+      this.logSupabaseError('users_profiles(select)', userErr);
+    } else {
+      delete this.supabaseErrors['users_profiles(select)'];
+      this.supabaseUsersCount = userCount ?? (userRows?.length || 0);
+      if (userRows) {
+        for (const raw of userRows) {
+          const mapped = this.mapUserRow(raw as Record<string, unknown>);
+          if (mapped) this.upsertLocalUser(mapped);
+        }
+      }
+    }
+
+    const { data: walletRows, error: walletErr } = await sb
+      .from('Real_wallets')
+      .select('*')
+      .limit(1000);
+    if (walletErr) {
+      this.logSupabaseError('Real_wallets(select)', walletErr);
+    } else {
+      delete this.supabaseErrors['Real_wallets(select)'];
+      if (walletRows) {
+        for (const w of walletRows) {
+          const uid = Number(w.user_id);
+          if (!Number.isFinite(uid)) continue;
+          this.wallets.set(Math.floor(uid), {
+            user_id: Math.floor(uid),
+            user_uuid: w.user_uuid ? String(w.user_uuid) : crypto.randomUUID(),
+            balance_cents: Number(w.balance_cents || 0),
+            currency: w.currency ? String(w.currency) : 'INR',
+            updated_at: w.updated_at ? String(w.updated_at) : new Date().toISOString(),
+          });
+        }
+      }
+    }
+  }
+
+  async findUserByIdentifierAsync(identifier: string): Promise<UserProfile | undefined> {
+    const clean = identifier.trim();
+    const isEmail = clean.includes('@');
+    const local = isEmail ? this.getUserByEmail(clean) : this.getUserByUsername(clean);
+    if (local) return local;
+
+    const sb = getSupabaseAdmin();
+    if (!sb) return undefined;
+
+    try {
+      const query = isEmail
+        ? sb.from('users_profiles').select('*').ilike('email', clean).maybeSingle()
+        : sb.from('users_profiles').select('*').ilike('username', clean).maybeSingle();
+      const { data, error } = await query;
+      if (error) {
+        this.logSupabaseError('users_profiles(lookup)', error);
+        return undefined;
+      }
+      if (!data) return undefined;
+      const mapped = this.mapUserRow(data as Record<string, unknown>);
+      if (!mapped) return undefined;
+      this.upsertLocalUser(mapped);
+
+      const { data: walletRow, error: wErr } = await sb
+        .from('Real_wallets')
+        .select('*')
+        .eq('user_id', mapped.id)
+        .maybeSingle();
+      if (wErr) {
+        this.logSupabaseError('Real_wallets(lookup)', wErr);
+      } else if (walletRow) {
+        this.wallets.set(mapped.id, {
+          user_id: mapped.id,
+          user_uuid: walletRow.user_uuid ? String(walletRow.user_uuid) : mapped.user_uuid,
+          balance_cents: Number(walletRow.balance_cents || 0),
+          currency: walletRow.currency ? String(walletRow.currency) : 'INR',
+          updated_at: walletRow.updated_at ? String(walletRow.updated_at) : new Date().toISOString(),
+        });
+      }
+      return mapped;
+    } catch (err) {
+      this.logSupabaseError('findUserByIdentifierAsync', err);
+      return undefined;
+    }
+  }
+
+  async updateLastLogin(userId: number, timestampIso: string): Promise<void> {
+    const user = this.getUserById(userId);
+    if (user) {
+      user.last_login_at = timestampIso;
+    }
+    const sb = getSupabaseAdmin();
+    if (!sb) return;
+    try {
+      const { error } = await this.resilientUpdate(
+        sb,
+        'users_profiles',
+        'id',
+        userId,
+        { last_login_at: timestampIso },
+        'users_profiles(last_login)'
+      );
+      if (error) {
+        this.logSupabaseError('users_profiles(last_login)', error);
+      }
+    } catch (err) {
+      this.logSupabaseError('users_profiles(last_login)', err);
+    }
+  }
+
+  async updateUserFields(
+    userId: number,
+    patch: Partial<Pick<UserProfile, 'kyc_status' | 'is_suspended' | 'full_name' | 'mobile_number'>>
+  ): Promise<void> {
+    const sb = getSupabaseAdmin();
+    if (!sb) return;
+    try {
+      const { error } = await this.resilientUpdate(
+        sb,
+        'users_profiles',
+        'id',
+        userId,
+        patch as Record<string, unknown>,
+        'users_profiles(update)'
+      );
+      if (error) {
+        this.logSupabaseError('users_profiles(update)', error);
+      }
+    } catch (err) {
+      this.logSupabaseError('users_profiles(update)', err);
+    }
+  }
+
   async createUser(input: {
     email: string;
     username: string;
@@ -836,7 +1171,7 @@ class DataStore {
     age_verified: boolean;
     referred_by_user_id: number | null;
     auth_uid?: string | null;
-  }): Promise<{ user: UserProfile; wallet: WalletRecord }> {
+  }): Promise<{ user: UserProfile; wallet: WalletRecord; supabaseSaved: boolean }> {
     const now = new Date().toISOString();
     const existingCodes = new Set(this.users.map((u) => u.referral_code.toUpperCase()));
     const referralCode = generateReferralCode(existingCodes);
@@ -864,37 +1199,60 @@ class DataStore {
       last_login_at: now,
     };
 
+    let supabaseSaved = false;
     const sb = getSupabaseAdmin();
     if (sb) {
       try {
-        const { data: dbUser, error } = await sb
-          .from('users_profiles')
-          .insert({
-            user_uuid: user.user_uuid,
-            auth_uid: user.auth_uid,
-            email: user.email,
-            username: user.username,
-            password_hash: user.password_hash,
-            role: user.role,
-            kyc_status: user.kyc_status,
-            age_verified: user.age_verified,
-            country: user.country,
-            referral_code: user.referral_code,
-            referred_by_user_id: user.referred_by_user_id,
-          })
-          .select('*')
-          .single();
-        if (!error && dbUser) {
+        const insertPayload: Record<string, unknown> = {
+          user_uuid: user.user_uuid,
+          auth_uid: user.auth_uid,
+          email: user.email,
+          username: user.username,
+          password_hash: user.password_hash,
+          role: user.role,
+          kyc_status: user.kyc_status,
+          age_verified: user.age_verified,
+          country: user.country,
+          referral_code: user.referral_code,
+          referred_by_user_id: user.referred_by_user_id,
+          last_login_at: now,
+        };
+        const { data: dbUser, error } = await this.resilientInsert(
+          sb,
+          'users_profiles',
+          insertPayload,
+          true,
+          'users_profiles(insert)'
+        );
+        if (error) {
+          this.logSupabaseError('users_profiles(insert)', error);
+        } else if (dbUser) {
           user.id = Number(dbUser.id);
-          await sb.from('Real_wallets').insert({
-            user_id: user.id,
-            user_uuid: user.user_uuid,
-            balance_cents: 0,
-            currency: 'INR',
-          });
+          if (user.id >= this.nextUserId) {
+            this.nextUserId = user.id + 1;
+          }
+          supabaseSaved = true;
+          this.supabaseUsersCount = Math.max(this.supabaseUsersCount + 1, this.users.length + 1);
+
+          const { error: walletErr } = await this.resilientUpsert(
+            sb,
+            'Real_wallets',
+            {
+              user_id: user.id,
+              user_uuid: user.user_uuid,
+              balance_cents: 0,
+              currency: 'INR',
+              updated_at: now,
+            },
+            'user_id',
+            'Real_wallets(insert)'
+          );
+          if (walletErr) {
+            this.logSupabaseError('Real_wallets(insert)', walletErr);
+          }
         }
-      } catch {
-        // Keep operating smoothly with local store mirror
+      } catch (err) {
+        this.logSupabaseError('users_profiles(insert)', err);
       }
     }
 
@@ -906,9 +1264,9 @@ class DataStore {
       updated_at: now,
     };
 
-    this.users.push(user);
+    this.upsertLocalUser(user);
     this.wallets.set(user.id, wallet);
-    return { user, wallet };
+    return { user, wallet, supabaseSaved };
   }
 
   getWallet(userId: number): WalletRecord {
@@ -968,7 +1326,11 @@ class DataStore {
     if (sb) {
       Promise.resolve(
         sb.from('Real_wallets').update({ balance_cents: nextBalance, updated_at: now }).eq('user_id', input.userId)
-      ).catch(() => {});
+      )
+        .then(({ error }) => {
+          if (error) this.logSupabaseError('Real_wallets(update)', error);
+        })
+        .catch((err) => this.logSupabaseError('Real_wallets(update)', err));
       Promise.resolve(
         sb.from('Real_transactions').insert({
           tx_uuid: tx.tx_uuid,
@@ -982,7 +1344,11 @@ class DataStore {
           notes: tx.notes,
           metadata: tx.metadata,
         })
-      ).catch(() => {});
+      )
+        .then(({ error }) => {
+          if (error) this.logSupabaseError('Real_transactions(insert)', error);
+        })
+        .catch((err) => this.logSupabaseError('Real_transactions(insert)', err));
     }
 
     return { wallet, transaction: tx };
@@ -1142,14 +1508,27 @@ class DataStore {
     }
     const sb = getSupabaseAdmin();
     if (sb) {
-      Promise.resolve(
-        sb.from('Real_game_rounds').upsert(round, { onConflict: 'serial_number' })
-      )
-        .then(({ error }) => {
-          if (error) this.logSupabaseError('Real_game_rounds(upsert)', error);
-          else this.supabaseRoundsCount = Math.max(this.supabaseRoundsCount, this.gameRounds.length);
-        })
-        .catch((err) => this.logSupabaseError('Real_game_rounds(upsert)', err));
+      if (this.hasGameRoundsWriteCompat) {
+        this.resilientUpsert(
+          sb,
+          'Real_game_rounds',
+          round as unknown as Record<string, unknown>,
+          'serial_number',
+          'Real_game_rounds(upsert)'
+        )
+          .then(({ error }) => {
+            if (error) {
+              const missing = this.extractMissingColumn(error);
+              if (missing && this.protectedColumns.has(missing)) {
+                this.hasGameRoundsWriteCompat = false;
+              }
+              this.logSupabaseError('Real_game_rounds(upsert)', error);
+            } else {
+              this.supabaseRoundsCount = Math.max(this.supabaseRoundsCount, this.gameRounds.length);
+            }
+          })
+          .catch((err) => this.logSupabaseError('Real_game_rounds(upsert)', err));
+      }
 
       if (this.hasGameStateTable) {
         Promise.resolve(
@@ -1265,13 +1644,14 @@ class DataStore {
     }
   }
 
-  logLogin(input: {
+  async logLogin(input: {
     userId: number | null;
     email: string | null;
     eventType: string;
     ipAddress: string | null;
     userAgent: string | null;
-  }) {
+  }): Promise<void> {
+    const now = new Date().toISOString();
     this.loginHistory.unshift({
       id: this.loginHistory.length + 1,
       user_id: input.userId,
@@ -1279,9 +1659,35 @@ class DataStore {
       event_type: input.eventType,
       ip_address: input.ipAddress,
       user_agent: input.userAgent,
-      created_at: new Date().toISOString(),
+      created_at: now,
     });
     if (this.loginHistory.length > 500) this.loginHistory.pop();
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      try {
+        const { error } = await this.resilientInsert(
+          sb,
+          'login_history',
+          {
+            user_id: input.userId,
+            email: input.email,
+            event_type: input.eventType,
+            ip_address: input.ipAddress,
+            user_agent: input.userAgent,
+          },
+          false,
+          'login_history(insert)'
+        );
+        if (error) {
+          this.logSupabaseError('login_history(insert)', error);
+        } else {
+          this.supabaseLoginHistoryCount++;
+        }
+      } catch (err) {
+        this.logSupabaseError('login_history(insert)', err);
+      }
+    }
   }
 
   bulkImportSerials(

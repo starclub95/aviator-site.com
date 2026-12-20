@@ -77,11 +77,11 @@ export function createApiRouter(): Router {
     }
     const { email, username, password, referralCode, ageVerified } = parsed.data;
 
-    if (db.getUserByEmail(email)) {
+    if (await db.findUserByIdentifierAsync(email)) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
-    if (db.getUserByUsername(username)) {
+    if (await db.findUserByIdentifierAsync(username)) {
       res.status(409).json({ error: 'This username is already taken.' });
       return;
     }
@@ -94,7 +94,7 @@ export function createApiRouter(): Router {
     }
 
     const passwordHash = hashPassword(password);
-    const { user } = await db.createUser({
+    const { user, supabaseSaved } = await db.createUser({
       email,
       username,
       password_hash: passwordHash,
@@ -103,7 +103,7 @@ export function createApiRouter(): Router {
       referred_by_user_id: refLookup.inviterId,
     });
 
-    db.logLogin({
+    await db.logLogin({
       userId: user.id,
       email: user.email,
       eventType: 'register',
@@ -117,19 +117,17 @@ export function createApiRouter(): Router {
       role: user.role,
     });
 
-    res.status(201).json({ token, user: sanitizeUser(user) });
+    res.status(201).json({ token, user: sanitizeUser(user), supabaseSaved });
   });
 
-  router.post('/auth/login', (req, res) => {
+  router.post('/auth/login', async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid login data.' });
       return;
     }
     const identifier = parsed.data.email.trim();
-    const user = identifier.includes('@')
-      ? db.getUserByEmail(identifier)
-      : db.getUserByUsername(identifier);
+    const user = await db.findUserByIdentifierAsync(identifier);
 
     if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
       res.status(401).json({ error: 'Invalid email/username or password.' });
@@ -140,8 +138,9 @@ export function createApiRouter(): Router {
       return;
     }
 
-    user.last_login_at = new Date().toISOString();
-    db.logLogin({
+    const now = new Date().toISOString();
+    await db.updateLastLogin(user.id, now);
+    await db.logLogin({
       userId: user.id,
       email: user.email,
       eventType: 'login',
@@ -169,6 +168,28 @@ export function createApiRouter(): Router {
   // ---- Game Endpoints ----
   router.get('/game/state', (_req, res) => {
     res.json(gameEngine.getSnapshot());
+  });
+
+  // Public read-only paginated Supabase Real_serial_results feed
+  router.get('/results', async (req, res) => {
+    const versionKey = String(req.query.versionKey || db.activeVersionKey).trim() || db.activeVersionKey;
+    const search = String(req.query.serial || '').trim();
+    const offset = Math.max(0, Math.floor(Number(req.query.offset || 0) || 0));
+    const limit = Math.min(100, Math.max(10, Math.floor(Number(req.query.limit || 50) || 50)));
+
+    const serialSearch = search ? Number(search.replace(/[^0-9]/g, '')) : null;
+    if (search && (!serialSearch || !Number.isFinite(serialSearch))) {
+      res.json({ results: [], total: 0, source: 'local' });
+      return;
+    }
+
+    const payload = await db.querySerialResults({
+      versionKey,
+      serialSearch: serialSearch && serialSearch > 0 ? Math.floor(serialSearch) : null,
+      offset,
+      limit,
+    });
+    res.json(payload);
   });
 
   router.post('/game/bet', requireAuth, (req: AuthedRequest, res) => {
@@ -747,7 +768,8 @@ export function createApiRouter(): Router {
   });
 
   // ---- Admin Users & Wallet Adjustment ----
-  router.get('/admin/users', requireAdmin, (req, res) => {
+  router.get('/admin/users', requireAdmin, async (req, res) => {
+    await db.refreshUsersFromSupabase();
     const q = String(req.query.q || '').trim().toLowerCase();
     let list = db.users;
     if (q) {
@@ -775,7 +797,7 @@ export function createApiRouter(): Router {
     res.json({ users: enriched });
   });
 
-  router.post('/admin/users/:userId/kyc', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/admin/users/:userId/kyc', requireAdmin, async (req: AuthedRequest, res) => {
     const user = db.getUserById(Number(req.params.userId));
     if (!user) {
       res.status(404).json({ error: 'User not found.' });
@@ -787,6 +809,7 @@ export function createApiRouter(): Router {
       return;
     }
     user.kyc_status = status as 'pending' | 'verified' | 'rejected';
+    await db.updateUserFields(user.id, { kyc_status: user.kyc_status });
     db.addAuditLog({
       actorUserId: req.user!.id,
       actorName: req.user!.username,
@@ -798,13 +821,14 @@ export function createApiRouter(): Router {
     res.json({ ok: true, user: sanitizeUser(user) });
   });
 
-  router.post('/admin/users/:userId/suspend', requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/admin/users/:userId/suspend', requireAdmin, async (req: AuthedRequest, res) => {
     const user = db.getUserById(Number(req.params.userId));
     if (!user) {
       res.status(404).json({ error: 'User not found.' });
       return;
     }
     user.is_suspended = Boolean(req.body?.suspended);
+    await db.updateUserFields(user.id, { is_suspended: user.is_suspended });
     db.addAuditLog({
       actorUserId: req.user!.id,
       actorName: req.user!.username,
