@@ -27,14 +27,9 @@ export function LoginPage() {
     <AppShell>
       <div className="max-w-md mx-auto px-4 py-12 sm:py-16">
         <div className="bg-[#14151b] border border-white/10 rounded-2xl p-6 sm:p-8 shadow-xl">
-          <div className="flex items-center gap-2.5 mb-6">
-            <span className="w-9 h-9 rounded-lg bg-[#e50924] flex items-center justify-center text-white">
-              <Plane className="w-5 h-5 -rotate-12" />
-            </span>
-            <div>
-              <h1 className="font-display text-xl font-bold text-white leading-tight">Sign In</h1>
-              <p className="text-xs text-zinc-400">Access your Aviator wallet &amp; live rounds</p>
-            </div>
+          <div className="mb-6">
+            <h1 className="font-display text-xl font-bold text-white leading-tight">Sign In</h1>
+            <p className="text-xs text-zinc-400">Access your Aviator wallet &amp; live rounds</p>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -140,16 +135,11 @@ export function RegisterPage() {
     <AppShell>
       <div className="max-w-md mx-auto px-4 py-10 sm:py-14">
         <div className="bg-[#14151b] border border-white/10 rounded-2xl p-6 sm:p-8 shadow-xl">
-          <div className="flex items-center gap-2.5 mb-6">
-            <span className="w-9 h-9 rounded-lg bg-[#e50924] flex items-center justify-center text-white">
-              <Plane className="w-5 h-5 -rotate-12" />
-            </span>
-            <div>
-              <h1 className="font-display text-xl font-bold text-white leading-tight">
-                Create Account
-              </h1>
-              <p className="text-xs text-zinc-400">Join live rounds &amp; referral rewards</p>
-            </div>
+          <div className="mb-6">
+            <h1 className="font-display text-xl font-bold text-white leading-tight">
+              Create Account
+            </h1>
+            <p className="text-xs text-zinc-400">Join live rounds &amp; referral rewards</p>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
